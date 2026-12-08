@@ -26,7 +26,7 @@ module.exports = {
                 password: mEnv.db.PASSWORD,
                 database: mEnv.db.NAME,
                 waitForConnections: true,
-                connectionLimit: 20,		// 300 → 20
+                connectionLimit: 300,		// 300 → 20
                 queueLimit: 0
             });
 
