@@ -80,6 +80,15 @@ module.exports = {
             console.log(toTime(new Date()) + " log error!!");
         }
     },
+    brief: function (err) {
+        let code = err && err.code ? String(err.code) : '';
+        let msg = err && err.message ? String(err.message) : (err ? String(err) : '');
+        let line = (code ? code + ' ' : '') + msg;
+        line = line.replace(/\s+/g, ' ').trim();
+        if (line.length > 160)
+            line = line.slice(0, 160);
+        return line;
+    },
     makePack: function (type, args, time = null) {
         var objPack = {type:type, args:args};
         objPack.id = randStr(12);

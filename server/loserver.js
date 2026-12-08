@@ -7,7 +7,7 @@ module.exports = class LoServer{
     constructor(){
         this.server = new WebSocket.Server({ noServer: true });
         this.packMap = new Map();
-        this.info = {tmPack:Date.now(), lockMap:new Map(), interWorker:null};
+        this.info = {tmPack:Date.now(), lockMap:new Map(), interWorker:null, intervalRunning:false, kickCount:0, noLoginCloseCount:0, dbFailCount:0, dbError:''};
         this.create();
     }
 
@@ -23,11 +23,6 @@ module.exports = class LoServer{
             client.isLogin = false;
             client.openAt = Date.now(); 
             client.on('message', message => {
-                if(client.isLogin)
-                    mCommon.log(`<onMessage> ${client.member.mb_uid} => ${message}`);
-                else 
-                    mCommon.log(`<onMessage> ${client.session} => ${message}`);
-
                 try {
 					pack = JSON.parse(message);
 					
@@ -53,21 +48,21 @@ module.exports = class LoServer{
                         default:break;
                     }
                 } catch(e){
-                    mCommon.log(`<OnMessage> (${client.session}) error : ${e}`, true);
+                    let who = client.member ? `mb_uid=${client.member.mb_uid}` : `session=${client.session}`;
+                    mCommon.log(`<OnMessage> ${who} error=${mCommon.brief(e)}`, true);
                 }
 
             });
             
-            client.on('close', (code, msg) => {
-                if(client.member){
-                    mCommon.log(`<OnClose> (${client.session}) Closed : code=${code}, msg=${msg}, mb_uid=${client.member.mb_uid}, db_sess=${client.member.sess_id}(${client.member.sess_addr})`, true);
-                }
-                else mCommon.log(`<OnClose> (${client.session}) Closed : code=${code}, msg=${msg}`, true);
+            client.on('close', (code) => {
+                if(client.member && !client.serverClosed)
+                    mCommon.log(`<Close> category=${client.member.category} mb_uid=${client.member.mb_uid} code=${code}`, true);
                 this.onClientClosed(client, code);
             });
 
             client.on('error', (error)=>{
-                mCommon.log(`<OnError> : (${client.session}) Error:${error}`);
+                let who = client.member ? `mb_uid=${client.member.mb_uid}` : `session=${client.session}`;
+                mCommon.log(`<Error> ${who} error=${mCommon.brief(error)}`, true);
             });
         });
         
@@ -99,108 +94,149 @@ module.exports = class LoServer{
         }
     }
 
+    shutdownClients(clients, reason){
+        for(let client of clients){
+            if(reason){
+                client.isLogin = false;
+                if(client.member && !client.kickLogged){
+                    client.kickLogged = true;
+                    this.info.kickCount++;
+                    mCommon.log(`<Kick> category=${client.member.category} mb_uid=${client.member.mb_uid} sess_id=${client.member.sess_id} reason=${reason}`, true);
+                }
+            } else {
+                this.info.noLoginCloseCount++;
+            }
+            client.serverClosed = true;
+            try {
+                client.close();
+            } catch (err) {
+                mCommon.log(`<Close> error=${mCommon.brief(err)}`, true);
+            }
+        }
+    }
+
     async intervalProc(){
 
         var server = this.server;
-        setInterval( async () => {
-
-            let tmNow = Date.now(); 
-            let loginClients = [];
-            let closeClients = [];
-
-            if(tmNow - this.info.tmPack > 60000){
-                this.info.tmPack = tmNow;
-                await this.procPackMap();
-
-                mCommon.log(`<Interval> Connect Cnt=${server.clients.size}`, true);
-            }
-
-            for(let client of server.clients) {
-
-                if(tmNow - client.openAt < 10000 )
-                    continue;
-
-                if(client.isLogin){
-                    if(tmNow - client.member.updated > 300000){
-                        client.isLogin = false;
-                        mCommon.log(`<Interval> (${client.session}) Closing : No Update `, false, true); 
-
-                    } else {
-                        loginClients.push(client);
-                        mCommon.log(`<Interval> (${client.session}) mb_uid=${client.member.mb_uid} (${client.member.category})`); 
-                    }
-
-                } else {
-                    closeClients.push(client);
-                    mCommon.log(`<Interval> (${client.session}) Closed : No Login`, false, true); 
-                }
-            };
-
-            if(closeClients.length > 0){
-                for(let client of closeClients){
-                    await client.close();
-                }
-            }
-
-            if(loginClients.length > 0){
-
-                let clientMap = new Map();
-                let clientArr = null;
-                let cat = "";
-                for(let client of loginClients) {
-                    
-                    if(cat !== client.member.category){
-                        if(cat.length > 0)
-                            clientMap.set(cat, clientArr); 
-                        
-                        cat = client.member.category
-                        clientArr = clientMap.get(cat);
-                        if(!clientArr)
-                            clientArr = [];
-                    }
-                    clientArr.push(client);
-                }
-                clientMap.set(cat, clientArr); 
-
-                for (let [cat, clientArr] of clientMap) {
-
-                    let sessIds = [];
-                    for(let client of clientArr) {
-                        sessIds.push(client.member.sess_id);
-                    }
-                    let arrSess = await gModel.sess.getByIds(cat, sessIds);
-
-                    let clientSess = null;
-                    for(let client of clientArr) {
-
-                        clientSess = null;
-                        if(client.member && arrSess && arrSess.length > 0){
-                            for(let sess of arrSess) {
-                                if(sess.sess_id === client.member.sess_id){
-                                    clientSess = sess;
-                                    break;
-                                }
-                            }
-                        }
-                        
-                        if(!clientSess){
-                            mCommon.log(`<Interval> (${client.session}) Closing : DbSess is NULL `, true); 
-                            client.isLogin = false;
-                        } else {
-                            let tmLast = new Date(clientSess.sess_time_last).getTime();
-                            if(tmNow - tmLast > 300000){
-                                client.isLogin = false;
-                                mCommon.log(`<Interval> (${client.session}) Closing : DbSess No Update `, true); 
-                            }
-                        }
-
-                    }
-                    
-                }
+        setInterval(async () => {
+            if(this.info.intervalRunning)
+                return;
+            this.info.intervalRunning = true;
+            try {
+                await this.intervalOnce(server);
+            } catch (err) {
+                this.info.dbFailCount++;
+                this.info.dbError = mCommon.brief(err);
+            } finally {
+                this.info.intervalRunning = false;
             }
         }, 30000);
 
+    }
 
+    async intervalOnce(server){
+        let tmNow = Date.now();
+        let summarize = false;
+
+        if(tmNow - this.info.tmPack > 60000){
+            this.info.tmPack = tmNow;
+            summarize = true;
+            try {
+                await this.procPackMap();
+            } catch (err) {
+                mCommon.log(`<Pack> error=${mCommon.brief(err)}`, true);
+            }
+        }
+
+        let loginClients = [];
+        let quietClients = [];
+        let pingKicks = [];
+
+        for(let client of server.clients) {
+            if(tmNow - client.openAt < 10000)
+                continue;
+            if(client.readyState === WebSocket.CLOSING || client.readyState === WebSocket.CLOSED)
+                continue;
+
+            if(client.isLogin && client.member){
+                if(tmNow - client.member.updated > 300000)
+                    pingKicks.push(client);
+                else
+                    loginClients.push(client);
+            } else {
+                quietClients.push(client);
+            }
+        }
+
+        this.shutdownClients(pingKicks, 'no_ping');
+        this.shutdownClients(quietClients, null);
+
+        let byCat = new Map();
+        for(let client of loginClients) {
+            let cat = client.member.category;
+            let arr = byCat.get(cat);
+            if(!arr){
+                arr = [];
+                byCat.set(cat, arr);
+            }
+            arr.push(client);
+        }
+
+        for(let [cat, clientArr] of byCat) {
+            let sessIds = [];
+            for(let client of clientArr)
+                sessIds.push(client.member.sess_id);
+
+            let arrSess = null;
+            try {
+                arrSess = await gModel.sess.getByIds(cat, sessIds);
+            } catch (err) {
+                this.info.dbFailCount++;
+                this.info.dbError = mCommon.brief(err);
+                continue;
+            }
+            if(!Array.isArray(arrSess)){
+                this.info.dbFailCount++;
+                this.info.dbError = 'getByIds returned no rows';
+                continue;
+            }
+
+            let sessGone = [];
+            let sessStale = [];
+            for(let client of clientArr) {
+                if(!client.isLogin || !client.member || client.readyState !== WebSocket.OPEN)
+                    continue;
+
+                let clientSess = null;
+                for(let sess of arrSess) {
+                    if(sess.sess_id === client.member.sess_id){
+                        clientSess = sess;
+                        break;
+                    }
+                }
+
+                if(!clientSess){
+                    sessGone.push(client);
+                } else {
+                    let tmLast = new Date(clientSess.sess_time_last).getTime();
+                    if(tmNow - tmLast > 300000)
+                        sessStale.push(client);
+                }
+            }
+            this.shutdownClients(sessGone, 'sess_gone');
+            this.shutdownClients(sessStale, 'sess_stale');
+        }
+
+        if(summarize){
+            let line = `<Interval> online=${server.clients.size} kick=${this.info.kickCount} noLoginClose=${this.info.noLoginCloseCount} dbFail=${this.info.dbFailCount}`;
+            if(this.info.dbFailCount && this.info.dbError)
+                line += ` dbError=${this.info.dbError}`;
+            mCommon.log(line, true);
+            this.info.kickCount = 0;
+            this.info.noLoginCloseCount = 0;
+            this.info.dbFailCount = 0;
+            this.info.dbError = '';
+        }
     }
 
 
@@ -219,11 +255,20 @@ module.exports = class LoServer{
         let resArgs = {result:result, code:code, masterId:uid, masterApp:client.member.category};
         let objPack = mCommon.makePack(mCommon.pk.masterStateChanged, resArgs);
         let sendMsg = JSON.stringify(objPack);
-        this.sendMsgToSlave(objPack.id, sendMsg, client.member.category, uid, false, true);
+        this.sendMsgToSlave(objPack.id, sendMsg, client.member.category, uid, false);
 
     }
 
-    async sendMsgToSlave(msgId, msg, masterCat, masterId, save=false, log=false){
+    safeSend(client, msg){
+        try {
+            client.send(msg);
+        } catch (err) {
+            let who = client && client.member ? client.member.mb_uid : (client ? client.session : '');
+            mCommon.log(`<Send> mb_uid=${who} error=${mCommon.brief(err)}`, true);
+        }
+    }
+
+    async sendMsgToSlave(msgId, msg, masterCat, masterId, save=false){
             
         var clients = this.server.clients;
 
@@ -239,14 +284,11 @@ module.exports = class LoServer{
                 master = client.member.masters[i];
 
                 if(master.id === masterId && master.cat === masterCat){
-                    if(log)
-                        mCommon.log(`<SendMsgToSlave> (${client.session}) ${client.member.mb_uid} (from ${masterCat}>>${masterId}) <== ${msg}`);
-    
                     if(save){
                         this.pushPackMap(client, msgId, msg);
                     }
     
-                    await client.send(msg);
+                    this.safeSend(client, msg);
                     break;
                 } else i++;
             }
@@ -262,7 +304,7 @@ module.exports = class LoServer{
         let args = {t: mCommon.tmStamp(Date.now())};
         let objPack = mCommon.makePack(mCommon.pk.metricsPong, args);
         let sendMsg = JSON.stringify(objPack);
-        await client.send(sendMsg);
+        this.safeSend(client, sendMsg);
     }
 
     
@@ -271,22 +313,42 @@ module.exports = class LoServer{
         if(args.game !== undefined){
             let result = mCommon.def.STATUS_FAIL, code = mCommon.def.CODE_FAIL;
 
-            let category = await gModel.category.getByName(args.game);
+            let category = null;
+            let categoryDbError = null;
+            try {
+                category = await gModel.category.getByName(args.game);
+            } catch (err) {
+                categoryDbError = err;
+            }
             if(!category){
                 result = mCommon.def.STATUS_FAIL;
                 code = mCommon.def.CODE_STOP;
+                if(categoryDbError)
+                    mCommon.log(`<Login> fail category=${args.game} reason=db_error ${mCommon.brief(categoryDbError)}`, true);
+                else
+                    mCommon.log(`<Login> fail category=${args.game} reason=stopped`, true);
             } else {
-                let sess = await gModel.sess.getById(args.game, args.session);
-                if(!sess) {
-                    mCommon.log(`<${mCommon.pk.loginResponse}> (${client.session}) category=${category.cat_name} db_sess=${args.session} Null `, true); 
+                let sess = null;
+                let sessDbError = null;
+                try {
+                    sess = await gModel.sess.getById(args.game, args.session);
+                } catch (err) {
+                    sessDbError = err;
+                }
+                if(sessDbError) {
+                    mCommon.log(`<Login> fail category=${category.cat_name} sess_id=${args.session} reason=db_error ${mCommon.brief(sessDbError)}`, true);
+                    result = mCommon.def.STATUS_FAIL;
+                    code = mCommon.def.CODE_FAIL;
+                } else if(!sess) {
+                    mCommon.log(`<Login> fail category=${category.cat_name} sess_id=${args.session} reason=no_sess`, true);
                     result = mCommon.def.STATUS_FAIL;
                     code = mCommon.def.CODE_FAIL;
                 } else if(this.isExistId(category.cat_name, sess.sess_id, sess.sess_mb_uid)) {
-                    mCommon.log(`<${mCommon.pk.loginResponse}> (${client.session}) category=${category.cat_name} mb_uid=${sess.sess_mb_uid}, db_sess=${sess.sess_id}(${sess.sess_pub_addr}) ExistId `, true); 
+                    mCommon.log(`<Login> fail category=${category.cat_name} mb_uid=${sess.sess_mb_uid} sess_id=${sess.sess_id} reason=dup`, true);
                     result = mCommon.def.STATUS_FAIL;
                     code = mCommon.def.CODE_DUPL;
                 } else {
-                    mCommon.log(`<${mCommon.pk.loginResponse}> (${client.session}) category=${category.cat_name} mb_uid==${sess.sess_mb_uid}, db_sess=${sess.sess_id}(${sess.sess_pub_addr}) Success `, true); 
+                    mCommon.log(`<Login> ok category=${category.cat_name} mb_uid=${sess.sess_mb_uid} sess_id=${sess.sess_id}`, true);
                     client.isLogin = true;
                     client.member = {sess_id:sess.sess_id, sess_addr:sess.sess_pub_addr, mb_uid:sess.sess_mb_uid, category:category.cat_name, masters:[], updated:Date.now()};
                     result = mCommon.def.STATUS_SUCCESS;
@@ -299,16 +361,15 @@ module.exports = class LoServer{
             let resArgs = {result:result, code:code};
             let objPack = mCommon.makePack(mCommon.pk.loginResponse, resArgs);
             let sendMsg = JSON.stringify(objPack);
-            mCommon.log(`<onLoginRequest> (${client.session}) <== ${sendMsg}`);
 
-            await client.send(sendMsg);
+            this.safeSend(client, sendMsg);
 
             if(client.isLogin){
                 let resArgs = {result:result, code:code, masterId:client.member.mb_uid, masterApp:client.member.category};
 
                 objPack = mCommon.makePack(mCommon.pk.masterStateChanged, resArgs);
                 sendMsg = JSON.stringify(objPack);
-                this.sendMsgToSlave(objPack.id, sendMsg, client.member.category, client.member.mb_uid, false, true);
+                this.sendMsgToSlave(objPack.id, sendMsg, client.member.category, client.member.mb_uid, false);
             }
 
         }
@@ -355,7 +416,6 @@ module.exports = class LoServer{
                 categoryPack.set(member.mb_uid, memberPack);
             } else {
                 memberPack = categoryPack.get(member.mb_uid); 
-                mCommon.log(`<createPackMap> (${client.session}) mb_uid=${member.mb_uid} packCnt = ${memberPack.size}`);
 
                 let msgs = [];
                 if(memberPack.size > 0){
@@ -372,25 +432,23 @@ module.exports = class LoServer{
                                 }
                             }
                         } catch(err) {
-                            mCommon.log(`<createPackMap> (${client.session}) mb_uid=${member.mb_uid} lock error : ${e}`, true);
+                            mCommon.log(`<Pack> mb_uid=${member.mb_uid} error=${mCommon.brief(err)}`, true);
                         } finally {
                             releaseLock();
                         }
                 }
 
-                mCommon.log(`<createPackMap> (${client.session}) mb_uid=${member.mb_uid} msg = ${msgs.length}`);
-
                 if(msgs.length > 0){
 
                     for(let msg of msgs){
 
-                        await client.send(msg);
+                        this.safeSend(client, msg);
                     }
                 }
 
             } 
         } catch(e){
-            mCommon.log(`<createPackMap> (${client.session}) mb_uid=${member.mb_uid} error : ${e}`, true);
+            mCommon.log(`<Pack> mb_uid=${member.mb_uid} error=${mCommon.brief(e)}`, true);
         }
 
     }
@@ -495,7 +553,7 @@ module.exports = class LoServer{
                         releaseLock = await memberLock.acquire();
                         clearPack(memberPack);
                     } catch(err) {
-                        mCommon.log(`<clearPackMap> (${client.session}) mb_uid=${member.mb_uid} lock error : ${e}`, true);
+                        mCommon.log(`<Pack> mb_uid=${member.mb_uid} error=${mCommon.brief(err)}`, true);
                     } finally {
                         releaseLock();
                     }
@@ -543,8 +601,6 @@ module.exports = class LoServer{
             return info;
         }
 
-        mCommon.log(`<procPackMap> start`, false, true);
-
         let tmNow = Date.now();
         let sumInfo = {total:0, delete:0};
         for (let [cid, categoryPack] of this.packMap) {
@@ -559,7 +615,7 @@ module.exports = class LoServer{
                             sumInfo.total += info.total;
                             sumInfo.delete += info.delete;
                         } catch(err) {
-                            mCommon.log(`<procPackMap> (${client.session}) mb_uid=${member.mb_uid} lock error : ${e}`, true);
+                            mCommon.log(`<Pack> error=${mCommon.brief(err)}`, true);
                         } finally {
                             releaseLock();
                         }
@@ -601,13 +657,25 @@ module.exports = class LoServer{
             if(args.masterApp !== undefined && args.masterApp.length > 0)
                 masterCat = args.masterApp;
 
-            let member = await gModel.member.getByUid(masterCat, args.masterId);
+            let member = null;
+            let memberDbError = null;
+            try {
+                member = await gModel.member.getByUid(masterCat, args.masterId);
+            } catch (err) {
+                memberDbError = err;
+            }
             if(masterCat === client.member.category && args.masterId === client.member.mb_uid){
                 result = mCommon.def.STATUS_FAIL;
                 code = mCommon.def.CODE_ERROR;   //no master
+                mCommon.log(`<SetMaster> category=${client.member.category} mb_uid=${client.member.mb_uid} master=${masterCat}:${args.masterId} reason=self`, true);
+            } else if(memberDbError){
+                result = mCommon.def.STATUS_FAIL;
+                code = mCommon.def.CODE_ERROR;   //no master
+                mCommon.log(`<SetMaster> category=${client.member.category} mb_uid=${client.member.mb_uid} master=${masterCat}:${args.masterId} reason=db_error ${mCommon.brief(memberDbError)}`, true);
             } else if(!member){
                 result = mCommon.def.STATUS_FAIL;
                 code = mCommon.def.CODE_ERROR;   //no master
+                mCommon.log(`<SetMaster> category=${client.member.category} mb_uid=${client.member.mb_uid} master=${masterCat}:${args.masterId} reason=not_found`, true);
             } else {
                 let bNeedSet = false;
                 masterMember = this.getExistMember(masterCat, args.masterId);
@@ -631,6 +699,7 @@ module.exports = class LoServer{
                     if(bDupl){
                         result = mCommon.def.STATUS_FAIL;
                         code = mCommon.def.CODE_INVALID;
+                        mCommon.log(`<SetMaster> category=${client.member.category} mb_uid=${client.member.mb_uid} master=${masterCat}:${args.masterId} reason=invalid`, true);
                     } else {
                         bNeedSet = true;
                         result = mCommon.def.STATUS_SUCCESS;
@@ -657,7 +726,6 @@ module.exports = class LoServer{
                     }
                     if(!bExist){
                         client.member.masters.push({"id":args.masterId, "cat":masterCat});
-                        mCommon.log(`<onSetMasterRequest> (${client.session}) len=${client.member.masters.length} id=${args.masterId} cat=${masterCat}`);
                     }
                     resArgs.masterId = args.masterId;
                     resArgs.masterApp = masterCat;
@@ -669,9 +737,8 @@ module.exports = class LoServer{
         
         let objPack = mCommon.makePack(mCommon.pk.setMasterResponse, resArgs);
         let sendMsg = JSON.stringify(objPack);
-        mCommon.log(`<onSetMasterRequest> (${client.session}) <== ${sendMsg}`);
 
-        await client.send(sendMsg);
+        this.safeSend(client, sendMsg);
     }
     
     async onResetMasterRequest(client, pack){
@@ -684,8 +751,6 @@ module.exports = class LoServer{
         } else if(args.masterId !== undefined){
             args.masterId = args.masterId.trim();
             if(args.masterId.length < 1 && (args.masterApp === undefined || args.masterApp.length == 0)){
-                mCommon.log(`<onResetMasterRequest> (${client.session}) RemoveLen=${client.member.masters.length}`);
-
                 client.member.masters = [];
                 result = mCommon.def.STATUS_SUCCESS;
                 code = mCommon.def.CODE_OK;
@@ -706,8 +771,6 @@ module.exports = class LoServer{
                         break;
                     } else i++;
                 }
-                mCommon.log(`<onResetMasterRequest> (${client.session}) CurrentLen=${client.member.masters.length} id=${args.masterId} cat=${masterCat}`);
-
                 result = mCommon.def.STATUS_SUCCESS;
                 code = mCommon.def.CODE_OK;
             }
@@ -717,9 +780,8 @@ module.exports = class LoServer{
         
         let objPack = mCommon.makePack(mCommon.pk.resetMasterResponse, resArgs);
         let sendMsg = JSON.stringify(objPack);
-        mCommon.log(`<onResetMasterRequest> (${client.session}) <== ${sendMsg}`);
 
-        await client.send(sendMsg);
+        this.safeSend(client, sendMsg);
     }
 
     async onMessageRequest(client, pack){
@@ -729,7 +791,7 @@ module.exports = class LoServer{
             
             let objPack = mCommon.makePack(mCommon.pk.onMessageResponse, args);
             let sendMsg = JSON.stringify(objPack);
-            this.sendMsgToSlave(objPack.id, sendMsg, client.member.category, client.member.mb_uid, true, true);
+            this.sendMsgToSlave(objPack.id, sendMsg, client.member.category, client.member.mb_uid, true);
 
             if(mCommon.def.SAVE_PACK){
 
@@ -740,8 +802,7 @@ module.exports = class LoServer{
 
                 objPack.resId = pack.id;
                 sendMsg = JSON.stringify(objPack);
-                mCommon.log(`<onMessageRequest> (${client.session}) ${client.member.mb_uid} <== ${sendMsg}`);
-                await client.send(sendMsg);
+                this.safeSend(client, sendMsg);
             }
                 
         }

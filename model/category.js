@@ -14,14 +14,12 @@ class Sess{
         try{
             let [data, ] = await conn.execute(sql);
             await conn.unprepare(sql);
-            await conn.release();
 
             if(data && data[0])
                 return data[0];
-            else null;
-        } catch(err){
-            await conn.release();
             return null;
+        } finally {
+            try { await conn.release(); } catch (e) {}
         }
     }
 
